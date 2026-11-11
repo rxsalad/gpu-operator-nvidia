@@ -1,0 +1,179 @@
+# ───────────────────────────────────────────────────────────────────────────
+# B300×8 NVIDIA 驱动容器镜像（中文注释版）
+#
+# 本文件是 Dockerfile 的中文注释版：全部指令与原文件逐行一致，只有注释不同
+# （可以用"去掉注释和空行后做 diff"来验证）。
+#
+# 用途：GPU Operator 的 nvidia-driver-daemonset 在每个 B300 节点上拉起这个
+#       镜像，由入口脚本 nvidia-driver 在容器内完成：重建 DKMS 模块、发布固件、
+#       加载内核模块、创建设备节点、启动 persistenced 与 Fabric Manager、
+#       加载 nvidia_peermem。
+#
+# 这个镜像在构建时做的事只有两类：
+#   1. 预编译：DKMS 为"目标内核"预先编译好 NVIDIA 内核模块；
+#   2. 暂存：把用户态库、固件、工具和入口脚本打包好。
+# 真正的"调整、重建、加载"只能在节点上由 nvidia-driver 完成（因为构建环境里
+# 没有宿主机的 MOFED，见下文）。
+#
+# 构建命令（TARGET_KERNEL 要与集群 GPU 节点的内核一致）：
+#   docker build \
+#     --build-arg TARGET_KERNEL=6.12.94+deb13-amd64 \
+#     --build-arg TARGET_KERNEL_PKG_VER=6.12.94-1 \
+#     -t richardxgf/nvidia-driver:590.48.01-v11-k61294-debian13 .
+# ───────────────────────────────────────────────────────────────────────────
+FROM debian:trixie
+
+# ── 构建参数 ────────────────────────────────────────────────────────────────
+# DRIVER_VERSION：NVIDIA 驱动版本。必须是 NVIDIA 的 debian13 CUDA 仓库里当前
+#                 仍然存在的版本，且下面 20 个包要在同一个版本下同时存在。
+# TARGET_KERNEL：目标内核（uname -r 的值）。镜像只匹配这一个内核，节点内核
+#                不同时驱动 Pod 会因 "no kernel headers" 失败。
+# TARGET_KERNEL_PKG_VER：该内核头文件包的 Debian 版本号，由内核号推导：
+#                6.12.94+deb13-amd64 → 6.12.94 → 6.12.94-1。
+ARG DRIVER_VERSION=590.48.01
+ARG TARGET_KERNEL=6.12.94+deb13-amd64
+ARG TARGET_KERNEL_PKG_VER=6.12.94-1
+# nvlsm（NVLink Subnet Manager，NVL5+ 上由 nvidia-fabricmanager-start.sh 使用）
+# 的版本号独立于驱动版本。单独锁定，保证构建可复现。
+ARG NVLSM_VERSION=2025.10.12-1
+# 把版本信息写进环境变量：nvidia-driver 脚本启动时会读取 DRIVER_VERSION
+# （缺失就直接报错退出），DKMS 重建时也要用到。
+ENV DRIVER_VERSION=${DRIVER_VERSION}
+ENV TARGET_KERNEL=${TARGET_KERNEL}
+# 让 apt / dpkg 不弹出交互提示，否则构建会卡住。
+ENV DEBIAN_FRONTEND=noninteractive
+
+# ── 系统工具 ────────────────────────────────────────────────────────────────
+# build-essential、dkms、libelf-dev、pkg-config：DKMS 编译内核模块所需
+# kmod        ：modprobe / lsmod / rmmod / modinfo 等模块管理命令
+# procps      ：pgrep / pkill（入口脚本用它们判断和停止守护进程）
+# pciutils    ：lspci（脚本打印 GPU 诊断信息，也是 Fabric Manager 启动脚本要用的）
+# infiniband-diags：ibstat（Fabric Manager 启动脚本用它取管理口的端口 GUID）
+# ca-certificates、curl、gnupg：下载与校验
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates curl gnupg kmod libelf-dev pkg-config \
+      build-essential dkms procps \
+      pciutils infiniband-diags && \
+    rm -rf /var/lib/apt/lists/*
+
+# ── 内核头文件：只装目标内核的 ───────────────────────────────────────────────
+# DKMS 会为 /lib/modules 下"有头文件的每一个内核"编译模块。如果装
+# linux-headers-amd64 元包，会拉入另一个（更新的）内核，DKMS 就会为它也编译，
+# 既浪费构建时间，又会让镜像里存在多个内核目录。所以这里精确锁定目标内核。
+# 装不上就构建失败，不会产出坏镜像。
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      linux-headers-${TARGET_KERNEL}=${TARGET_KERNEL_PKG_VER} && \
+    rm -rf /var/lib/apt/lists/*
+
+# ── NVIDIA debian13 CUDA 仓库（GPG 验证）────────────────────────────────────
+# debian13 仓库用的签名密钥与 debian12 不同（"Kitmaker (Debian 13 Trixie)"），
+# 其自签名是 SHA-256，Debian 13 的 apt 接受；而旧的 debian12 密钥是 SHA1 自签名，
+# trixie 从 2026-02-01 起拒绝，这就是该镜像早期版本需要 [trusted=yes] 的原因。
+# 现在重新启用了 GPG 验证。
+#
+# cuda-keyring 这个包同时带有密钥和 signed-by 形式的 sources.list 条目，
+# 装上它就配好了仓库。keyring 本身是信任锚点，必然在任何签名可以校验之前
+# 就下载下来，所以用 SHA-256 校验和锁定这个 .deb。
+# 注意：这个哈希是写死的；NVIDIA 重新打包 keyring（如轮换密钥）后会校验失败，
+# 构建终止，届时重新下载并替换哈希即可。
+# 用 dpkg -i 而不是 apt-get install：keyring 就在要配置的这个仓库里，
+# 仓库还没配好时 apt 找不到它。
+ADD https://developer.download.nvidia.com/compute/cuda/repos/debian13/x86_64/cuda-keyring_1.1-1_all.deb /tmp/
+RUN echo "d0d4ef986a44400f9db33c600ef33a985175e7cc63d805a10e1839c7a1e78f5f  /tmp/cuda-keyring_1.1-1_all.deb" \
+      | sha256sum -c - && \
+    dpkg -i /tmp/cuda-keyring_1.1-1_all.deb && \
+    rm /tmp/cuda-keyring_1.1-1_all.deb && \
+    apt-get update
+
+# ── 驱动包：计算所需的最小集合（共 20 个），全部锁定到 DRIVER_VERSION-1 ──────────
+# 为什么不装 nvidia-open / nvidia-driver 元包：它们会拉入 X11、OpenGL、视频编码
+# 等显示栈，计算节点不需要；而且元包只锁自身版本，传递依赖可能被 apt 解析到
+# 更新的驱动版本（例如 595.x）造成冲突。
+# 所以这里逐个列出并锁成同一个版本，没有出现在命令行里的包不会被"顺带"选到新版。
+#
+# 注意：Debian 的 "nvidia-smi" 包只是一个文档桩；真正的 nvidia-smi 二进制在
+# nvidia-driver-cuda 里，而该包的依赖链会拉入显示栈。所以下面不装它，
+# 改为在后面的步骤里直接提取二进制。
+#
+# nvidia-kernel-support 必须显式锁定，尽管这里没有任何包直接引用它：
+# nvidia-kernel-open-dkms 预依赖虚拟包 nvidia-installer-cleanup，而它由
+# nvidia-kernel-support 提供。不锁定的话，apt 会把它解析到最新的提供者（610.x），
+# 后者又依赖版本匹配的 nvidia-modprobe，与下面的版本锁冲突。
+#
+# 包的分类：
+#   内核模块  ：nvidia-kernel-open-dkms（开源内核模块源码，安装时 DKMS 编译）、
+#               nvidia-kernel-support
+#   用户态库  ：libcuda1、libnvidia-ml1、libnvidia-cfg1、libnvidia-ptxjitcompiler1、
+#               libnvidia-gpucomp、libnvidia-nvvm4、libnvidia-allocator1、
+#               libnvidia-api1、libnvidia-sandboxutils、libnvidia-pkcs11-openssl3
+#   工具      ：nvidia-modprobe、nvidia-persistenced
+#   固件      ：firmware-nvidia-gsp
+#   B300 / 多 GPU 特有（5 个）：
+#               libnvidia-nscq（NVSwitch 查询）、libnvidia-nvvm704、
+#               nvidia-fabricmanager（NVSwitch 管理）、nvidia-imex、
+#               nvlsm（NVLink 子网管理器，版本独立）
+RUN apt-get install -y --no-install-recommends \
+      nvidia-kernel-open-dkms=${DRIVER_VERSION}-1 \
+      nvidia-kernel-support=${DRIVER_VERSION}-1 \
+      libcuda1=${DRIVER_VERSION}-1 \
+      libnvidia-ml1=${DRIVER_VERSION}-1 \
+      libnvidia-cfg1=${DRIVER_VERSION}-1 \
+      libnvidia-nscq=${DRIVER_VERSION}-1 \
+      libnvidia-pkcs11-openssl3=${DRIVER_VERSION}-1 \
+      libnvidia-ptxjitcompiler1=${DRIVER_VERSION}-1 \
+      libnvidia-gpucomp=${DRIVER_VERSION}-1 \
+      libnvidia-nvvm4=${DRIVER_VERSION}-1 \
+      libnvidia-nvvm704=${DRIVER_VERSION}-1 \
+      libnvidia-allocator1=${DRIVER_VERSION}-1 \
+      libnvidia-api1=${DRIVER_VERSION}-1 \
+      libnvidia-sandboxutils=${DRIVER_VERSION}-1 \
+      nvidia-modprobe=${DRIVER_VERSION}-1 \
+      nvidia-persistenced=${DRIVER_VERSION}-1 \
+      nvidia-fabricmanager=${DRIVER_VERSION}-1 \
+      nvidia-imex=${DRIVER_VERSION}-1 \
+      firmware-nvidia-gsp=${DRIVER_VERSION}-1 \
+      nvlsm=${NVLSM_VERSION} \
+      && rm -rf /var/lib/apt/lists/*
+
+# ── 验证 DKMS 已为目标内核编出模块 ──────────────────────────────────────────
+# nvidia-kernel-open-dkms 的 postinst 会对 /lib/modules 下"有头文件的每个内核"
+# 执行 `dkms install -m nvidia -v <版本>`。这里 ls 一下产物目录：如果目录为空
+# 或不存在，构建会在此处失败，比到运行时才发现要好。
+#
+# 注意：此时的 nvidia-peermem.ko 是"空壳"——构建环境里没有 MOFED，
+# 源码里的实现被整体编译掉，init 只返回 -EINVAL（modinfo 的 depends 为空，
+# 约 2.3 KB）。它不能用于 GPUDirect RDMA，必须在节点上用宿主机 MOFED 重建
+# （由 nvidia-driver 的 build_modules 完成）。nvidia、nvidia_uvm、
+# nvidia_modeset 不依赖 MOFED，预编译的版本本身是完整的。
+RUN ls -la /lib/modules/${TARGET_KERNEL}/updates/dkms/
+
+# ── 暂存固件到不会被覆盖的路径 ───────────────────────────────────────────────
+# 运行时 Operator 会把宿主机的 hostPath 挂载到 Pod 里的 /lib/firmware，
+# 这会遮住 firmware-nvidia-gsp 包装在那里的文件。所以先拷到 /opt/nvidia-firmware，
+# 入口脚本在运行时再把它发布到 Operator 挂载的目录里（publish_firmware）。
+RUN mkdir -p /opt/nvidia-firmware && \
+    cp -r /lib/firmware/nvidia /opt/nvidia-firmware/
+
+# ── 提取 nvidia-smi（和 nvidia-debugdump），但不安装该包 ─────────────────────
+# 这两个二进制在 nvidia-driver-cuda 里；安装这个包会拉入整条显示栈依赖链。
+# 做法：只下载 .deb，解包，拷出两个二进制，其余全部丢弃。
+RUN cd /tmp && \
+    apt-get update && \
+    apt-get download nvidia-driver-cuda=${DRIVER_VERSION}-1 && \
+    dpkg-deb -x nvidia-driver-cuda_*.deb /tmp/ndc && \
+    cp /tmp/ndc/usr/bin/nvidia-smi /usr/bin/ && \
+    cp /tmp/ndc/usr/bin/nvidia-debugdump /usr/bin/ && \
+    rm -rf /tmp/ndc /tmp/nvidia-driver-cuda_*.deb /var/lib/apt/lists/*
+
+# ── 入口脚本 ────────────────────────────────────────────────────────────────
+COPY nvidia-driver /usr/local/bin/nvidia-driver
+RUN chmod +x /usr/local/bin/nvidia-driver
+
+# 告诉 nvidia-container-toolkit：不要把 GPU 设备挂进"驱动容器自己"。
+# 驱动容器是去加载驱动、创建设备节点的，不是 GPU 的使用者，挂进来只会造成混淆。
+ENV NVIDIA_VISIBLE_DEVICES=void
+
+# 容器启动即执行 `nvidia-driver init`（驱动 Pod 的主流程）。
+# Operator 还会用同一个镜像、以 reload_nvidia_peermem / probe_nvidia_peermem
+# 为命令来启动 peermem sidecar 及其探针。
+ENTRYPOINT ["/usr/local/bin/nvidia-driver", "init"]

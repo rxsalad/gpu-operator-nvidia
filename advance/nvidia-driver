@@ -1,0 +1,375 @@
+#!/bin/bash
+# Minimal Debian 13 NVIDIA driver-container entrypoint for the NVIDIA GPU Operator.
+#
+# Targets DOKS GPU Operator Ready clusters running 8x B300 SXM6 nodes.
+# Assumptions baked in: NVSwitch fabric is always present, host MOFED is
+# always present, RoCE/RDMA is always wanted, exactly 8 GPUs per node.
+# Anything that violates those assumptions is a hard failure.
+#
+# Subcommands invoked by the operator:
+#   init                     — main driver pod entrypoint
+#   reload_nvidia_peermem    — sidecar pod entrypoint (peermem lifecycle)
+#   probe_nvidia_peermem     — startup probe for the peermem sidecar
+
+set -eu
+
+DRIVER_VERSION="${DRIVER_VERSION:?DRIVER_VERSION env required}"
+HOST_KERNEL="$(uname -r)"
+RUN_DIR=/run/nvidia
+DRIVER_ROOT=${RUN_DIR}/driver
+PID_FILE=${RUN_DIR}/nvidia-driver.pid
+HOST_DEV=/proc/1/root/dev
+EXPECTED_GPU_COUNT=8
+
+log() { echo "[nvidia-driver] $*"; }
+
+fatal() { log "FATAL: $*"; exit 1; }
+
+require_module() {
+    local m="$1"
+    if [ ! -f "/lib/modules/${HOST_KERNEL}/updates/dkms/${m}.ko" ] && \
+       [ ! -f "/lib/modules/${HOST_KERNEL}/updates/dkms/${m}.ko.xz" ]; then
+        log "Module ${m} not present in /lib/modules/${HOST_KERNEL}/updates/dkms — building via DKMS"
+        dkms install -m nvidia -v "${DRIVER_VERSION}" -k "${HOST_KERNEL}" --no-depmod
+        return
+    fi
+    log "Module ${m} already built for ${HOST_KERNEL}"
+}
+
+# NVIDIA's nvidia-peermem Kbuild auto-detects MOFED at /usr/src/ofa_kernel/<arch>/<kver>/.
+# When the operator is deployed with driver.rdma.useHostMofed=true, host /usr/src is
+# mounted at /run/mellanox/drivers/usr/src. Symlinking lets the in-container DKMS build
+# pick up MOFED's Module.symvers and rdma headers — without it, peermem builds with
+# missing ib_uverbs CRCs and fails to insmod with EINVAL.
+setup_mofed_symlink() {
+    local mofed_root=/run/mellanox/drivers/usr/src/ofa_kernel-dkms
+    if [ ! -f "${mofed_root}/x86_64/${HOST_KERNEL}/Module.symvers" ]; then
+        fatal "Host MOFED tree not found at ${mofed_root}/x86_64/${HOST_KERNEL} — B300 nodes require MOFED for GPUDirect RDMA"
+    fi
+    log "Host MOFED detected — symlinking /usr/src/ofa_kernel -> ${mofed_root}"
+    ln -sfn "${mofed_root}" /usr/src/ofa_kernel
+}
+
+# Returns 0 if the on-disk peermem.ko depends on ib_uverbs (i.e. was built with MOFED).
+peermem_has_mofed_linkage() {
+    local ko
+    for ko in "/lib/modules/${HOST_KERNEL}/updates/dkms/nvidia-peermem.ko.xz" \
+              "/lib/modules/${HOST_KERNEL}/updates/dkms/nvidia-peermem.ko"; do
+        if [ -f "${ko}" ]; then
+            modinfo "${ko}" 2>/dev/null | awk '/^depends:/' | grep -q ib_uverbs
+            return $?
+        fi
+    done
+    return 1
+}
+
+build_modules() {
+    log "Host kernel: ${HOST_KERNEL}"
+    log "Driver version: ${DRIVER_VERSION}"
+    if [ ! -d "/lib/modules/${HOST_KERNEL}/build" ] && [ ! -d "/usr/src/linux-headers-${HOST_KERNEL}" ]; then
+        fatal "no kernel headers for ${HOST_KERNEL} found"
+    fi
+
+    setup_mofed_symlink
+
+    # The image ships with prebuilt DKMS modules (built without MOFED at image build).
+    # MOFED is always present on B300, and prebuilt peermem never has ib_uverbs linkage,
+    # so this rebuild branch always fires today. (See follow-up: ship a peermem-with-MOFED
+    # variant at image-build time to skip this on the happy path.)
+    if ! peermem_has_mofed_linkage; then
+        log "Prebuilt nvidia-peermem.ko has no ib_uverbs dependency — rebuilding nvidia DKMS modules against host MOFED"
+        dkms remove -m nvidia -v "${DRIVER_VERSION}" -k "${HOST_KERNEL}" 2>&1 | tail -5 || true
+        dkms install -m nvidia -v "${DRIVER_VERSION}" -k "${HOST_KERNEL}" --no-depmod
+        peermem_has_mofed_linkage || fatal "nvidia-peermem.ko still lacks ib_uverbs linkage after MOFED-aware rebuild"
+        log "nvidia-peermem.ko now linked against MOFED ib_uverbs"
+        return
+    fi
+
+    require_module nvidia
+    require_module nvidia_uvm
+    require_module nvidia_modeset
+}
+
+# Unload any nvidia kernel modules that survived from a prior pod. We always
+# reload from a clean state because (a) the firmware path may have changed,
+# (b) the prior pod's modules may have failed adapter init silently, (c) the
+# cost of an unconditional reload is bounded and matches what NVIDIA's own
+# driver containers do.
+unload_modules_if_loaded() {
+    local any_loaded=0
+    for m in nvidia_peermem nvidia_uvm nvidia_modeset nvidia_drm nvidia; do
+        if lsmod | awk '{print $1}' | grep -qx "${m}"; then
+            any_loaded=1
+            break
+        fi
+    done
+    if [ "${any_loaded}" = "0" ]; then
+        return
+    fi
+    log "Pre-existing nvidia modules detected — unloading for a clean reload"
+    pkill -x nv-fabricmanage 2>/dev/null || true
+    pkill -x nvidia-persiste 2>/dev/null || true
+    wait_for_proc_exit nv-fabricmanage 30
+    wait_for_proc_exit nvidia-persiste 30
+    for m in nvidia_peermem nvidia_uvm nvidia_modeset nvidia_drm nvidia; do
+        if lsmod | awk '{print $1}' | grep -qx "${m}"; then
+            log "rmmod ${m}"
+            rmmod "${m}" 2>/dev/null || log "WARN: rmmod ${m} returned non-zero"
+        fi
+    done
+}
+
+load_modules() {
+    log "Running depmod for ${HOST_KERNEL}"
+    depmod "${HOST_KERNEL}" || true
+    for m in nvidia nvidia_uvm nvidia_modeset; do
+        if lsmod | awk '{print $1}' | grep -qx "${m}"; then
+            log "${m} already loaded"
+            continue
+        fi
+        log "modprobe ${m}"
+        modprobe "${m}"
+    done
+}
+
+# Create /dev/nvidia* nodes on the host. The container's /dev is its own
+# tmpfs, so calling nvidia-modprobe from inside the container would only
+# create nodes in the container view. We poke the host /dev directly via
+# procfs and use mknod with major/minor numbers from /proc/devices.
+create_device_nodes() {
+    log "Creating /dev/nvidia* device nodes on host (${HOST_DEV})"
+
+    local nv_major nv_uvm_major
+    nv_major=$(awk '$2=="nvidia-frontend" || $2=="nvidia" {print $1; exit}' /proc/devices)
+    nv_uvm_major=$(awk '$2=="nvidia-uvm" {print $1; exit}' /proc/devices)
+
+    if [ -z "${nv_major}" ]; then
+        log "/proc/devices nvidia entries:"
+        grep -i nvidia /proc/devices || true
+        fatal "nvidia char major not found in /proc/devices — module didn't register"
+    fi
+    log "nvidia char major=${nv_major}, nvidia-uvm major=${nv_uvm_major:-none}"
+
+    local gpus
+    gpus=$(ls /proc/driver/nvidia/gpus 2>/dev/null | wc -l)
+    if [ "${gpus}" -ne "${EXPECTED_GPU_COUNT}" ]; then
+        log "GPU diagnostics dump:"
+        log "  /proc/driver/nvidia/gpus:"
+        ls /proc/driver/nvidia/gpus 2>&1 | sed 's/^/    /' || true
+        log "  PCI devices (vendor 10de):"
+        lspci -d 10de: 2>&1 | sed 's/^/    /' || true
+        log "  Recent dmesg (nvidia/NVRM):"
+        dmesg 2>/dev/null | grep -iE 'nvidia|nvrm' | tail -30 | sed 's/^/    /' || true
+        fatal "expected ${EXPECTED_GPU_COUNT} GPUs in /proc/driver/nvidia/gpus, found ${gpus} — adapter init failed"
+    fi
+    log "Creating nodes for ${gpus} GPUs"
+
+    # Create on host's /dev (where workload pods see them via the toolkit's
+    # /dev/nvidia* bind mounts) AND on this container's local /dev (so that
+    # nvidia-smi / fabricmanager running inside the driver pod can talk to
+    # the kernel modules through their normal device-file interfaces).
+    local target
+    for target in "${HOST_DEV}" "/dev"; do
+        local i
+        for i in $(seq 0 $((gpus - 1))); do
+            if [ ! -e "${target}/nvidia${i}" ]; then
+                mknod -m 666 "${target}/nvidia${i}" c "${nv_major}" "${i}"
+            fi
+        done
+        [ -e "${target}/nvidiactl" ] || mknod -m 666 "${target}/nvidiactl" c "${nv_major}" 255
+        if [ -n "${nv_uvm_major}" ]; then
+            [ -e "${target}/nvidia-uvm" ]       || mknod -m 666 "${target}/nvidia-uvm"       c "${nv_uvm_major}" 0
+            [ -e "${target}/nvidia-uvm-tools" ] || mknod -m 666 "${target}/nvidia-uvm-tools" c "${nv_uvm_major}" 1
+        fi
+    done
+
+    log "Host /dev/nvidia* now:"
+    ls -la "${HOST_DEV}"/nvidia* 2>&1 | head -20 || true
+}
+
+# B300 has NVSwitch fabric, so persistenced is required for stable PCI state.
+start_persistenced() {
+    if pgrep -x nvidia-persiste >/dev/null 2>&1; then
+        log "nvidia-persistenced already running"
+        return
+    fi
+    log "Starting nvidia-persistenced"
+    /usr/bin/nvidia-persistenced --no-persistence-mode --user root \
+        || fatal "nvidia-persistenced failed to start"
+    # Confirm it actually stayed up — the daemonized process can exit after fork.
+    sleep 1
+    pgrep -x nvidia-persiste >/dev/null 2>&1 \
+        || fatal "nvidia-persistenced exited immediately after start"
+}
+
+# Start NVIDIA Fabric Manager. Required on NVSwitch systems (B300 always has it).
+# Without it, nvidia-smi reports "No devices were found" on NVSwitched GPUs.
+#
+# We delegate to nvidia-fabricmanager-start.sh because for NVL5+ systems (B300)
+# it must:
+#   1. Detect the management ConnectX port via lspci VPD + ibstat.
+#   2. Start nvlsm (NVLink Subnet Manager) first with the captured port GUID.
+#   3. Then start nv-fabricmanager with the same port GUID.
+# Hand-rolling that in a shell script is brittle; reuse the upstream wrapper.
+start_fabricmanager() {
+    if pgrep -x nv-fabricmanage >/dev/null 2>&1; then
+        log "nv-fabricmanager already running"
+        return
+    fi
+    [ -x /usr/bin/nvidia-fabricmanager-start.sh ] \
+        || fatal "/usr/bin/nvidia-fabricmanager-start.sh missing — required on B300"
+    mkdir -p /var/run/nvidia-fabricmanager
+    log "Starting nvidia-fabricmanager-start.sh --mode start"
+    /usr/bin/nvidia-fabricmanager-start.sh --mode start \
+        || fatal "nvidia-fabricmanager-start.sh exited non-zero"
+    sleep 1
+    pgrep -x nv-fabricmanage >/dev/null 2>&1 \
+        || fatal "nv-fabricmanager exited immediately after start"
+}
+
+# B300 nodes exist to do multi-node NCCL over RoCE; peermem is the whole point.
+# Failing to load peermem means GPUDirect RDMA is off and inter-node throughput
+# silently collapses by an order of magnitude. Crashloop the pod instead.
+load_peermem() {
+    if ! lsmod | awk '{print $1}' | grep -qx mlx5_ib; then
+        fatal "mlx5_ib not loaded — RoCE/RDMA stack missing on a B300 node"
+    fi
+    if lsmod | awk '{print $1}' | grep -qx nvidia_peermem; then
+        log "nvidia_peermem already loaded"
+        return 0
+    fi
+    log "modprobe nvidia_peermem"
+    modprobe nvidia_peermem || fatal "nvidia_peermem load failed — GPUDirect RDMA unavailable"
+}
+
+publish_driver_root() {
+    mkdir -p "${DRIVER_ROOT}"
+    if mountpoint -q "${DRIVER_ROOT}"; then
+        # Stale rbind from a crashed prior pod — tear down and re-mount cleanly.
+        log "Stale ${DRIVER_ROOT} mount detected — unmounting before re-bind"
+        umount -R "${DRIVER_ROOT}" || fatal "failed to unmount stale ${DRIVER_ROOT}"
+    fi
+    log "Bind-mounting / to ${DRIVER_ROOT}"
+    mount --rbind / "${DRIVER_ROOT}"
+    mount --make-rslave "${DRIVER_ROOT}"
+}
+
+signal_ready() {
+    mkdir -p "${RUN_DIR}/validations"
+    touch "${RUN_DIR}/validations/.driver-ctr-ready"
+    echo $$ > "${PID_FILE}"
+    log "Signaled ready: ${RUN_DIR}/validations/.driver-ctr-ready"
+}
+
+# Wait for a process to exit. $1 = pgrep -x pattern, $2 = max seconds.
+wait_for_proc_exit() {
+    local pattern="$1" max_s="${2:-30}" elapsed=0
+    while pgrep -x "${pattern}" >/dev/null 2>&1; do
+        if [ "${elapsed}" -ge "${max_s}" ]; then
+            log "WARN: ${pattern} still running after ${max_s}s — sending SIGKILL"
+            pkill -KILL -x "${pattern}" 2>/dev/null || true
+            sleep 1
+            return
+        fi
+        sleep 1
+        elapsed=$((elapsed + 1))
+    done
+}
+
+# Idempotent: safe to run multiple times (TERM trap + EXIT trap).
+SHUTDOWN_DONE=0
+shutdown_handler() {
+    if [ "${SHUTDOWN_DONE}" = "1" ]; then return 0; fi
+    SHUTDOWN_DONE=1
+    log "Shutting down — stopping daemons and unloading modules"
+    pkill -TERM -x nv-fabricmanage 2>/dev/null || true
+    pkill -TERM -x nvidia-persiste 2>/dev/null || true
+    wait_for_proc_exit nv-fabricmanage 30
+    wait_for_proc_exit nvidia-persiste 30
+    for m in nvidia_peermem nvidia_uvm nvidia_modeset nvidia_drm nvidia; do
+        rmmod "${m}" 2>/dev/null || true
+    done
+    if mountpoint -q "${DRIVER_ROOT}"; then
+        umount -R "${DRIVER_ROOT}" || true
+    fi
+    rm -f "${PID_FILE}" "${RUN_DIR}/validations/.driver-ctr-ready"
+}
+
+publish_firmware() {
+    # The operator mounts a hostPath at /lib/firmware (volume name nv-firmware,
+    # backed by /run/nvidia/driver/lib/firmware on the host). We populate that
+    # mount with the GSP firmware files so the kernel can load them when
+    # nvidia probes the GPU PCI devices.
+    #
+    # Without firmware: per-GPU adapter init fails with
+    # "RmInitAdapter failed! (0x61:0x56:2038)" and nvidia-smi reports
+    # "No devices were found".
+    local src=/opt/nvidia-firmware/nvidia
+    local dst=/lib/firmware/nvidia
+    [ -d "${src}" ] || fatal "firmware staging dir ${src} missing — image build problem"
+    log "Publishing GSP firmware to ${dst} (operator-mounted hostPath)"
+    mkdir -p "${dst}"
+    cp -r "${src}/." "${dst}/"
+    ls "${dst}/${DRIVER_VERSION}" 2>&1 | head -10
+}
+
+# Point the kernel's firmware loader at the operator's hostPath. The operator
+# bind-mounts /sys/module/firmware_class/parameters/path into this container,
+# but does NOT write to it — we have to. Must run before modprobe nvidia,
+# otherwise per-GPU adapter init fails with "RmInitAdapter failed (0x61:0x56:2038)"
+# because the kernel can't find nvidia/<ver>/gsp_ga10x.bin.
+set_firmware_search_path() {
+    local path_file=/sys/module/firmware_class/parameters/path
+    local search_path=/run/nvidia/driver/lib/firmware
+    [ -e "${path_file}" ] || fatal "${path_file} not present — operator volume mount missing"
+    [ -w "${path_file}" ] || fatal "${path_file} not writable — kernel won't find GSP firmware"
+    log "Setting kernel firmware search path: ${search_path}"
+    echo -n "${search_path}" > "${path_file}"
+    log "firmware_class.path now: $(cat ${path_file})"
+}
+
+cmd_init() {
+    mkdir -p "${RUN_DIR}/validations"
+    trap shutdown_handler EXIT SIGTERM SIGINT
+    build_modules
+    publish_firmware                # drop .bin files into the operator-mounted hostPath
+    set_firmware_search_path        # tell the kernel to look there before modprobe
+    unload_modules_if_loaded        # clean state from any prior pod
+    load_modules
+    create_device_nodes             # asserts exactly 8 GPUs probed
+    publish_driver_root             # bind-mount rootfs so toolkit/etc can read libs
+    start_persistenced              # fatal on B300
+    start_fabricmanager             # fatal on B300
+    load_peermem                    # fatal on B300 (RDMA is the point)
+    signal_ready
+    log "Driver pod is ready. Sleeping forever."
+    while true; do sleep 3600 & wait $!; done
+}
+
+cmd_reload_nvidia_peermem() {
+    log "reload_nvidia_peermem: starting"
+    until lsmod | awk '{print $1}' | grep -qx nvidia; do
+        log "Waiting for nvidia kernel module…"
+        sleep 5
+    done
+    if lsmod | awk '{print $1}' | grep -qx nvidia_peermem; then
+        log "nvidia_peermem already loaded"
+    else
+        log "Loading nvidia_peermem"
+        modprobe nvidia_peermem || log "WARN: nvidia_peermem modprobe failed"
+    fi
+    log "Sleeping forever (peermem sidecar)"
+    while true; do sleep 3600 & wait $!; done
+}
+
+cmd_probe_nvidia_peermem() {
+    if lsmod | awk '{print $1}' | grep -qx nvidia_peermem; then exit 0; fi
+    exit 1
+}
+
+case "${1:-init}" in
+    init)                    cmd_init ;;
+    reload_nvidia_peermem)   cmd_reload_nvidia_peermem ;;
+    probe_nvidia_peermem)    cmd_probe_nvidia_peermem ;;
+    *) echo "Usage: $0 {init|reload_nvidia_peermem|probe_nvidia_peermem}"; exit 1 ;;
+esac

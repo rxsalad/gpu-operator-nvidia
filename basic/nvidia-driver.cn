@@ -1,0 +1,264 @@
+#!/bin/bash
+# NVIDIA 驱动容器入口脚本 — 用于 DOKS H100 单 GPU 节点
+#
+# 从 B300 版本简化而来：移除了 RDMA、NVSwitch、MIG 相关内容。
+# 假设条件：恰好 1 张 GPU，无 MOFED，无 Fabric Manager。
+#
+# 子命令（由 GPU Operator 调用）：
+#   init  — 驱动容器的主要入口点
+
+set -eu
+
+DRIVER_VERSION="${DRIVER_VERSION:?DRIVER_VERSION 环境变量必须设置}"
+HOST_KERNEL="$(uname -r)"
+RUN_DIR=/run/nvidia
+DRIVER_ROOT=${RUN_DIR}/driver
+PID_FILE=${RUN_DIR}/nvidia-driver.pid
+HOST_DEV=/proc/1/root/dev          # 宿主机真正的 /dev
+EXPECTED_GPU_COUNT=1
+
+log() { echo "[nvidia-driver] $*"; }
+fatal() { log "FATAL: $*"; exit 1; }
+
+# ── 构建 / 验证内核模块 ──────────────────────────────────────────────
+# Dockerfile 构建时 DKMS 已经为指定的内核编译好了 .ko 文件。
+# 此处校验它们是否存在（防止运行时内核与构建时不一致）；如果
+# 缺失，尝试在运行时通过 DKMS 重建。
+build_modules() {
+    log "宿主机内核: ${HOST_KERNEL}"
+    log "驱动版本: ${DRIVER_VERSION}"
+
+    # 确认内核头文件存在（DKMS 编译的前提）
+    if [ ! -d "/lib/modules/${HOST_KERNEL}/build" ] && \
+       [ ! -d "/usr/src/linux-headers-${HOST_KERNEL}" ]; then
+        fatal "未找到 ${HOST_KERNEL} 的内核头文件"
+    fi
+
+    # 检查 DKMS 预编译的 nvidia.ko 是否存在。
+    # H100 单卡没有 MOFED 依赖，预编译模块即完整——不需要运行时重建。
+    if [ ! -f "/lib/modules/${HOST_KERNEL}/updates/dkms/nvidia.ko" ] && \
+       [ ! -f "/lib/modules/${HOST_KERNEL}/updates/dkms/nvidia.ko.xz" ]; then
+        log "未找到预编译的 nvidia.ko —— 通过 DKMS 构建"
+        dkms install -m nvidia -v "${DRIVER_VERSION}" -k "${HOST_KERNEL}" --no-depmod
+    else
+        log "预编译 DKMS 模块已验证，适用于 ${HOST_KERNEL}"
+    fi
+}
+
+# ── 卸载前一个 Pod 残留的模块 ─────────────────────────────────────────
+# GPU Operator 升级或驱动 Pod 重启时，旧 Pod 加载的模块可能还在内核中。
+# 按正确顺序卸载（依赖反向：uvm → modeset → drm → nvidia）。
+unload_modules_if_loaded() {
+    local any_loaded=0
+    for m in nvidia_uvm nvidia_modeset nvidia_drm nvidia; do
+        if lsmod | awk '{print $1}' | grep -qx "${m}"; then
+            any_loaded=1
+            break
+        fi
+    done
+    if [ "${any_loaded}" = "0" ]; then
+        return    # 没有残留模块，直接跳过
+    fi
+    log "检测到已有的 nvidia 模块 —— 卸载以清理后重新加载"
+    pkill -x nvidia-persiste 2>/dev/null || true
+    for m in nvidia_uvm nvidia_modeset nvidia_drm nvidia; do
+        if lsmod | awk '{print $1}' | grep -qx "${m}"; then
+            log "rmmod ${m}"
+            rmmod "${m}" 2>/dev/null || log "警告: rmmod ${m} 返回非零"
+        fi
+    done
+}
+
+# ── 加载内核模块 ──────────────────────────────────────────────────────
+# 加载顺序很重要：nvidia（核心）→ nvidia_uvm（统一内存）→ nvidia_modeset
+# （模式设置 + DRM）。容器内执行 modprobe 直接影响宿主机内核。
+load_modules() {
+    log "为 ${HOST_KERNEL} 运行 depmod"
+    depmod "${HOST_KERNEL}" || true
+    for m in nvidia nvidia_uvm nvidia_modeset; do
+        if lsmod | awk '{print $1}' | grep -qx "${m}"; then
+            log "${m} 已加载，跳过"
+            continue
+        fi
+        log "modprobe ${m}"
+        modprobe "${m}"
+    done
+}
+
+# ── 在宿主机和容器两侧创建 /dev/nvidia* 设备节点 ──────────────────────
+# 加载内核模块后，/proc/devices 注册了字符设备主设备号，但 /dev 下
+# 还没有对应的设备节点。需要手动创建。
+#
+# 关键点：容器的 /dev 是独立的 tmpfs（不是宿主机），必须通过
+# /proc/1/root/dev 访问宿主机的真实 /dev。两边都要创建。
+create_device_nodes() {
+    log "创建 /dev/nvidia* 设备节点"
+
+    # 从 /proc/devices 读取 nvidia 字符设备的主设备号
+    local nv_major nv_uvm_major
+    nv_major=$(awk '$2=="nvidia-frontend" || $2=="nvidia" {print $1; exit}' /proc/devices)
+    nv_uvm_major=$(awk '$2=="nvidia-uvm" {print $1; exit}' /proc/devices)
+
+    if [ -z "${nv_major}" ]; then
+        log "/proc/devices 中的 nvidia 条目："
+        grep -i nvidia /proc/devices || true
+        fatal "nvidia 字符设备主设备号未在 /proc/devices 中注册 —— 模块未正确加载"
+    fi
+    log "nvidia 主设备号=${nv_major}, nvidia-uvm 主设备号=${nv_uvm_major:-无}"
+
+    # 检查 GPU 数量是否与预期一致
+    local gpus
+    gpus=$(ls /proc/driver/nvidia/gpus 2>/dev/null | wc -l)
+    if [ "${gpus}" -ne "${EXPECTED_GPU_COUNT}" ]; then
+        log "GPU 诊断信息："
+        log "  /proc/driver/nvidia/gpus:"
+        ls /proc/driver/nvidia/gpus 2>&1 | sed 's/^/    /' || true
+        log "  PCI 设备 (vendor 10de):"
+        lspci -d 10de: 2>&1 | sed 's/^/    /' || true
+        fatal "预期 ${EXPECTED_GPU_COUNT} 张 GPU，实际发现 ${gpus} 张"
+    fi
+    log "检测到 ${gpus} 张 GPU"
+
+    # 在宿主机 /dev 和容器 /dev 下各创建一遍
+    local target
+    for target in "${HOST_DEV}" "/dev"; do
+        local i
+        # 为每张 GPU 创建 /dev/nvidia0, nvidia1, ...
+        for i in $(seq 0 $((gpus - 1))); do
+            [ -e "${target}/nvidia${i}" ] || \
+                mknod -m 666 "${target}/nvidia${i}" c "${nv_major}" "${i}"
+        done
+        # 控制设备节点
+        [ -e "${target}/nvidiactl" ] || \
+            mknod -m 666 "${target}/nvidiactl" c "${nv_major}" 255
+        # UVM 设备节点（统一内存）
+        if [ -n "${nv_uvm_major}" ]; then
+            [ -e "${target}/nvidia-uvm" ]       || \
+                mknod -m 666 "${target}/nvidia-uvm"       c "${nv_uvm_major}" 0
+            [ -e "${target}/nvidia-uvm-tools" ] || \
+                mknod -m 666 "${target}/nvidia-uvm-tools" c "${nv_uvm_major}" 1
+        fi
+    done
+
+    log "宿主机 /dev/nvidia*："
+    ls -la "${HOST_DEV}"/nvidia* 2>&1 | head -20 || true
+}
+
+# ── 启动 nvidia-persistenced ──────────────────────────────────────────
+# 该守护进程保持 GPU 驱动常驻加载，避免无 CUDA 进程使用时驱动被
+# 自动卸载。如果不启动，首次 CUDA 调用有冷启动延迟（需等待驱动加载）。
+start_persistenced() {
+    if pgrep -x nvidia-persiste >/dev/null 2>&1; then
+        log "nvidia-persistenced 已在运行"
+        return
+    fi
+    log "启动 nvidia-persistenced"
+    /usr/bin/nvidia-persistenced --no-persistence-mode --user root \
+        || fatal "nvidia-persistenced 启动失败"
+    sleep 1
+    pgrep -x nvidia-persiste >/dev/null 2>&1 \
+        || fatal "nvidia-persistenced 启动后立即退出"
+}
+
+# ── 发布驱动根文件系统（供 toolkit / dcgm 使用） ─────────────────────
+# 将容器内的整个根文件系统 bind-mount 到 /run/nvidia/driver。
+# GPU Operator 将 /run/nvidia 作为 hostPath 挂载到宿主机上，
+# 所以这个操作也让宿主机的 /run/nvidia/driver 能访问驱动库。
+# CDI spec 通过这个路径将非标准路径 remap 回容器内标准路径：
+#   /run/nvidia/driver/usr/lib/.../libcuda.so.590.48.01
+#   → 容器内 /usr/lib/.../libcuda.so.590.48.01
+publish_driver_root() {
+    mkdir -p "${DRIVER_ROOT}"
+    if mountpoint -q "${DRIVER_ROOT}"; then
+        log "检测到 ${DRIVER_ROOT} 旧挂载点 —— 重新挂载前先卸载"
+        umount -R "${DRIVER_ROOT}" || fatal "卸载旧的 ${DRIVER_ROOT} 失败"
+    fi
+    log "将 / bind-mount 到 ${DRIVER_ROOT}"
+    mount --rbind / "${DRIVER_ROOT}"
+    mount --make-rslave "${DRIVER_ROOT}"
+}
+
+# ── 发布 GSP 固件 ────────────────────────────────────────────────────
+# Dockerfile 构建时已将固件从 /lib/firmware/nvidia 暂存到 /opt/。
+# 运行时 Operator 用 hostPath 挂载了 /lib/firmware（宿主机固件），
+# 所以容器内 /lib/firmware 指向宿主机，把固件拷贝到这里，
+# 内核才能找到 NVIDIA 的 GSP 固件。
+publish_firmware() {
+    local src=/opt/nvidia-firmware/nvidia
+    local dst=/lib/firmware/nvidia
+    [ -d "${src}" ] || fatal "固件暂存目录 ${src} 不存在"
+    log "发布 GSP 固件到 ${dst}"
+    mkdir -p "${dst}"
+    cp -r "${src}/." "${dst}/"
+}
+
+# ── 设置内核固件搜索路径 ──────────────────────────────────────────────
+# 告诉内核在加载固件时优先从哪里查找。GSP 固件（GPU 支持的
+# 服务器固件模式）不是内置在内核中的，需要内核在运行时加载。
+# /sys/module/firmware_class/parameters/path 是 operator volume
+# 挂载的宿主机路径，写入后内核优先在此路径下搜索固件。
+set_firmware_search_path() {
+    local path_file=/sys/module/firmware_class/parameters/path
+    local search_path=/run/nvidia/driver/lib/firmware
+    [ -e "${path_file}" ] || fatal "${path_file} 不存在 —— operator volume 可能未挂载"
+    [ -w "${path_file}" ] || fatal "${path_file} 不可写"
+    log "设置内核固件搜索路径: ${search_path}"
+    echo -n "${search_path}" > "${path_file}"
+}
+
+# ── 通知 GPU Operator 驱动就绪 ────────────────────────────────────────
+# 写入 .driver-ctr-ready 标记文件，GPU Operator 检测到该文件后
+# 才会继续启动后续组件（container-toolkit → device-plugin → ...）。
+signal_ready() {
+    mkdir -p "${RUN_DIR}/validations"
+    touch "${RUN_DIR}/validations/.driver-ctr-ready"
+    echo $$ > "${PID_FILE}"
+    log "已通知就绪"
+}
+
+# ── 优雅关闭 ──────────────────────────────────────────────────────────
+# Pod 被删除时（升级、节点 drain），GPU Operator 发送 SIGTERM。
+# 清理顺序：停 persistenced → 卸载模块 → 卸载 bind-mount → 清理标记文件。
+SHUTDOWN_DONE=0
+shutdown_handler() {
+    if [ "${SHUTDOWN_DONE}" = "1" ]; then return 0; fi
+    SHUTDOWN_DONE=1
+    log "正在关闭"
+    pkill -TERM -x nvidia-persiste 2>/dev/null || true
+    for m in nvidia_uvm nvidia_modeset nvidia_drm nvidia; do
+        rmmod "${m}" 2>/dev/null || true
+    done
+    if mountpoint -q "${DRIVER_ROOT}"; then
+        umount -R "${DRIVER_ROOT}" || true
+    fi
+    rm -f "${PID_FILE}" "${RUN_DIR}/validations/.driver-ctr-ready"
+}
+
+# ── 主流程 ────────────────────────────────────────────────────────────
+# 严格串行执行：每个步骤依赖前一步的结果。
+# 如果中途失败（set -eu），Pod 退出，GPU Operator 会记录事件。
+cmd_init() {
+    mkdir -p "${RUN_DIR}/validations"
+    trap shutdown_handler EXIT SIGTERM SIGINT
+
+    build_modules               # ① 验证或构建 DKMS 模块
+    publish_firmware            # ② 将暂存的 GSP 固件发布到 hostPath 挂载点
+    set_firmware_search_path    # ③ 告诉内核固件搜索路径
+    unload_modules_if_loaded    # ④ 清理前一个 Pod 残留的模块
+    load_modules                # ⑤ modprobe：nvidia → uvm → modeset
+    create_device_nodes         # ⑥ mknod：在宿主机和容器创建 /dev/nvidia*
+    publish_driver_root         # ⑦ bind-mount 根文件系统（供 CDI remap）
+    start_persistenced          # ⑧ 保持驱动常驻
+
+    signal_ready                # ⑨ 通知 GPU Operator 驱动就绪
+
+    log "驱动 Pod 已就绪，进入永久挂起。"
+    # 不能 exit——驱动已加载到宿主机内核，容器退出后没有进程保持它；
+    # 用 sleep 循环挂起，shutdown_handler 在收到信号时清理。
+    while true; do sleep 3600 & wait $!; done
+}
+
+case "${1:-init}" in
+    init) cmd_init ;;
+    *)    echo "用法: $0 init"; exit 1 ;;
+esac

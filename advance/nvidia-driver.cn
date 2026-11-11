@@ -1,0 +1,476 @@
+#!/bin/bash
+# ───────────────────────────────────────────────────────────────────────────
+# NVIDIA 驱动容器入口脚本（B300×8 / Debian 13 / GPU Operator），中文注释版
+#
+# 本文件是 nvidia-driver 的中文注释版：全部代码与原文件逐行一致，只有注释不同
+# （可以用"去掉注释和空行后做 diff"来验证）。脚本里 log / fatal 打印的日志文本
+# 保持英文原样，这样排障时仍然可以直接按原文关键字搜索日志。
+#
+# 目标：DOKS 上的 GPU Operator Ready 集群，8×B300 SXM6 节点。
+# 写死的假设（违反任何一条都直接失败，不降级）：
+#   1. NVSwitch fabric 一定存在；
+#   2. 宿主机一定已经装了 MOFED（由 DigitalOcean 预装在节点镜像里）；
+#   3. 一定需要 RoCE/RDMA（GPUDirect RDMA 靠 nvidia_peermem）；
+#   4. 每个节点恰好 8 张 GPU。
+#
+# Operator 会用以下子命令调用本脚本：
+#   init                     驱动 Pod 主容器的入口（Dockerfile 里的 ENTRYPOINT）
+#   reload_nvidia_peermem    peermem sidecar 的入口（管理 peermem 的生命周期）
+#   probe_nvidia_peermem     peermem sidecar 的启动探针与存活探针
+#
+# 本脚本运行在"特权容器"里，共享宿主机内核：容器里执行的 modprobe 直接作用于
+# 宿主机那个唯一运行的内核；设备节点要通过 /proc/1/root/dev 在宿主机的 /dev
+# 里创建。
+# ───────────────────────────────────────────────────────────────────────────
+
+# -e：任何命令失败即退出；-u：使用未定义变量即报错。
+set -eu
+
+# ── 全局变量 ────────────────────────────────────────────────────────────────
+# DRIVER_VERSION 由镜像的 ENV 提供；缺失时直接报错退出。
+DRIVER_VERSION="${DRIVER_VERSION:?DRIVER_VERSION env required}"
+# 宿主机内核版本（容器与宿主机共享内核，所以 uname -r 就是宿主机内核）。
+HOST_KERNEL="$(uname -r)"
+# Operator 挂载的目录，驱动容器与其他组件（toolkit、validator 等）通过它交换状态。
+RUN_DIR=/run/nvidia
+# 驱动容器把自己的根文件系统 bind-mount 到这里，供 toolkit / CDI 读取驱动库。
+DRIVER_ROOT=${RUN_DIR}/driver
+PID_FILE=${RUN_DIR}/nvidia-driver.pid
+# 宿主机真正的 /dev（容器自己的 /dev 是独立的 tmpfs，所以要经 /proc/1/root 访问）。
+HOST_DEV=/proc/1/root/dev
+# 期望的 GPU 数量。B300 节点固定为 8；数量不符会让驱动 Pod 失败。
+EXPECTED_GPU_COUNT=8
+
+# ── 日志与失败 ──────────────────────────────────────────────────────────────
+log() { echo "[nvidia-driver] $*"; }
+
+# 记录 FATAL 并以非零退出。驱动 Pod 会因此崩溃重启（CrashLoop），问题尽早暴露。
+fatal() { log "FATAL: $*"; exit 1; }
+
+# ── 检查某个内核模块是否已为当前内核构建 ────────────────────────────────────
+# 在 /lib/modules/<内核>/updates/dkms/ 下找 <模块>.ko 或 <模块>.ko.xz；
+# 找不到就现场用 DKMS 构建。
+require_module() {
+    local m="$1"
+    if [ ! -f "/lib/modules/${HOST_KERNEL}/updates/dkms/${m}.ko" ] && \
+       [ ! -f "/lib/modules/${HOST_KERNEL}/updates/dkms/${m}.ko.xz" ]; then
+        log "Module ${m} not present in /lib/modules/${HOST_KERNEL}/updates/dkms — building via DKMS"
+        dkms install -m nvidia -v "${DRIVER_VERSION}" -k "${HOST_KERNEL}" --no-depmod
+        return
+    fi
+    log "Module ${m} already built for ${HOST_KERNEL}"
+}
+
+# ── 把宿主机的 MOFED 树链接成 /usr/src/ofa_kernel ───────────────────────────
+# nvidia-peermem 的 Kbuild / conftest 在 /usr/src/ofa_kernel/<arch>/<内核>/ 等
+# 路径下寻找 MOFED 的头文件和 Module.symvers（源码已核实）。
+# 当 Operator 以 driver.rdma.useHostMofed=true 部署时，宿主机的 /usr/src 被挂载到
+# 容器的 /run/mellanox/drivers/usr/src。做一个符号链接，容器内的 DKMS 构建才能
+# 找到 MOFED 的 Module.symvers 和 rdma 头文件。
+# 没有它，peermem 会编成"空壳"：找不到 ib_register_peer_memory_client，
+# 源码里的实现被整体编译掉，init 只返回 -EINVAL，modprobe 报 "Invalid argument"。
+setup_mofed_symlink() {
+    local mofed_root=/run/mellanox/drivers/usr/src/ofa_kernel-dkms
+    if [ ! -f "${mofed_root}/x86_64/${HOST_KERNEL}/Module.symvers" ]; then
+        fatal "Host MOFED tree not found at ${mofed_root}/x86_64/${HOST_KERNEL} — B300 nodes require MOFED for GPUDirect RDMA"
+    fi
+    log "Host MOFED detected — symlinking /usr/src/ofa_kernel -> ${mofed_root}"
+    ln -sfn "${mofed_root}" /usr/src/ofa_kernel
+}
+
+# ── 判断磁盘上的 peermem.ko 是不是"完整版" ──────────────────────────────────
+# 完整版（编译时有 MOFED）的 modinfo depends 里含 ib_uverbs；空壳的 depends 为空。
+# 返回 0：完整版；返回 1：空壳或文件不存在。
+peermem_has_mofed_linkage() {
+    local ko
+    for ko in "/lib/modules/${HOST_KERNEL}/updates/dkms/nvidia-peermem.ko.xz" \
+              "/lib/modules/${HOST_KERNEL}/updates/dkms/nvidia-peermem.ko"; do
+        if [ -f "${ko}" ]; then
+            modinfo "${ko}" 2>/dev/null | awk '/^depends:/' | grep -q ib_uverbs
+            return $?
+        fi
+    done
+    return 1
+}
+
+# ── 确保内核模块可用（必要时重建）───────────────────────────────────────────
+build_modules() {
+    log "Host kernel: ${HOST_KERNEL}"
+    log "Driver version: ${DRIVER_VERSION}"
+    # 防线之一：镜像里只装了目标内核的头文件，节点内核不同就会在这里失败。
+    if [ ! -d "/lib/modules/${HOST_KERNEL}/build" ] && [ ! -d "/usr/src/linux-headers-${HOST_KERNEL}" ]; then
+        fatal "no kernel headers for ${HOST_KERNEL} found"
+    fi
+
+    setup_mofed_symlink
+
+    # 镜像里带的是构建时预编译的 DKMS 模块（构建时没有 MOFED）。
+    # B300 上 MOFED 一定存在，而预编译的 peermem 永远没有 ib_uverbs 依赖，
+    # 所以目前这个重建分支每次启动都会执行。（后续改进思路：在镜像构建时就提供
+    # 一个带 MOFED 的 peermem 变体，让正常路径跳过重建。）
+    # 注意：重建的是全部 5 个 NVIDIA 模块（nvidia、nvidia_uvm、nvidia_modeset、
+    # nvidia_drm、nvidia_peermem），而不是只重编 peermem。
+    if ! peermem_has_mofed_linkage; then
+        log "Prebuilt nvidia-peermem.ko has no ib_uverbs dependency — rebuilding nvidia DKMS modules against host MOFED"
+        dkms remove -m nvidia -v "${DRIVER_VERSION}" -k "${HOST_KERNEL}" 2>&1 | tail -5 || true
+        dkms install -m nvidia -v "${DRIVER_VERSION}" -k "${HOST_KERNEL}" --no-depmod
+        peermem_has_mofed_linkage || fatal "nvidia-peermem.ko still lacks ib_uverbs linkage after MOFED-aware rebuild"
+        log "nvidia-peermem.ko now linked against MOFED ib_uverbs"
+        # 重建成功后直接返回：不再执行下面对 nvidia / nvidia_uvm / nvidia_modeset 的检查。
+        return
+    fi
+
+    require_module nvidia
+    require_module nvidia_uvm
+    require_module nvidia_modeset
+}
+
+# ── 卸载上一个 Pod 残留的 NVIDIA 内核模块 ───────────────────────────────────
+# 每次启动都从"干净状态"重新加载，理由（脚本原注释）：
+#   (a) 固件搜索路径可能变了；
+#   (b) 上一个 Pod 的模块可能在初始化 GPU 时静默失败；
+#   (c) 无条件重载的代价有限，并且与 NVIDIA 官方驱动容器的做法一致。
+# 卸载顺序：先停 Fabric Manager 和 persistenced（它们持有设备），再按依赖的
+# 反方向 rmmod。进程名在内核里被截断为 15 个字符，所以 pgrep/pkill 用的是
+# nv-fabricmanage 和 nvidia-persiste。
+# 注意：这里没有停 nvlsm（上游官方脚本会通过 pid 文件停它）。
+unload_modules_if_loaded() {
+    local any_loaded=0
+    for m in nvidia_peermem nvidia_uvm nvidia_modeset nvidia_drm nvidia; do
+        if lsmod | awk '{print $1}' | grep -qx "${m}"; then
+            any_loaded=1
+            break
+        fi
+    done
+    if [ "${any_loaded}" = "0" ]; then
+        return
+    fi
+    log "Pre-existing nvidia modules detected — unloading for a clean reload"
+    pkill -x nv-fabricmanage 2>/dev/null || true
+    pkill -x nvidia-persiste 2>/dev/null || true
+    wait_for_proc_exit nv-fabricmanage 30
+    wait_for_proc_exit nvidia-persiste 30
+    for m in nvidia_peermem nvidia_uvm nvidia_modeset nvidia_drm nvidia; do
+        if lsmod | awk '{print $1}' | grep -qx "${m}"; then
+            log "rmmod ${m}"
+            rmmod "${m}" 2>/dev/null || log "WARN: rmmod ${m} returned non-zero"
+        fi
+    done
+}
+
+# ── 加载 NVIDIA 内核模块 ────────────────────────────────────────────────────
+# 加载顺序：nvidia（核心）→ nvidia_uvm（统一内存）→ nvidia_modeset。
+# 注意：这里不加载 nvidia_drm（虽然 DKMS 也编出了它），也不加载 nvidia_peermem
+# （peermem 在后面的 load_peermem 里加载，且要在 Fabric Manager 之后）。
+load_modules() {
+    log "Running depmod for ${HOST_KERNEL}"
+    depmod "${HOST_KERNEL}" || true
+    for m in nvidia nvidia_uvm nvidia_modeset; do
+        if lsmod | awk '{print $1}' | grep -qx "${m}"; then
+            log "${m} already loaded"
+            continue
+        fi
+        log "modprobe ${m}"
+        modprobe "${m}"
+    done
+}
+
+# ── 创建 /dev/nvidia* 设备节点 ──────────────────────────────────────────────
+# 在宿主机的 /dev 上创建节点。容器的 /dev 是它自己的 tmpfs，如果在容器里调用
+# nvidia-modprobe，只会在"容器视图"里创建节点，工作负载 Pod 看不到。
+# 所以这里经 procfs（/proc/1/root/dev）直接操作宿主机的 /dev，用 mknod 并使用
+# /proc/devices 里的主设备号。
+create_device_nodes() {
+    log "Creating /dev/nvidia* device nodes on host (${HOST_DEV})"
+
+    local nv_major nv_uvm_major
+    # nvidia 字符设备的主设备号（模块加载后才会出现在 /proc/devices 里）。
+    nv_major=$(awk '$2=="nvidia-frontend" || $2=="nvidia" {print $1; exit}' /proc/devices)
+    nv_uvm_major=$(awk '$2=="nvidia-uvm" {print $1; exit}' /proc/devices)
+
+    if [ -z "${nv_major}" ]; then
+        log "/proc/devices nvidia entries:"
+        grep -i nvidia /proc/devices || true
+        fatal "nvidia char major not found in /proc/devices — module didn't register"
+    fi
+    log "nvidia char major=${nv_major}, nvidia-uvm major=${nv_uvm_major:-none}"
+
+    # 断言：驱动探测到的 GPU 数量必须恰好等于 EXPECTED_GPU_COUNT（8）。
+    # 数量不对通常是 GSP 固件没加载或 adapter 初始化失败，这里会打印诊断信息
+    # （/proc/driver/nvidia/gpus、lspci、dmesg）再 fatal。
+    local gpus
+    gpus=$(ls /proc/driver/nvidia/gpus 2>/dev/null | wc -l)
+    if [ "${gpus}" -ne "${EXPECTED_GPU_COUNT}" ]; then
+        log "GPU diagnostics dump:"
+        log "  /proc/driver/nvidia/gpus:"
+        ls /proc/driver/nvidia/gpus 2>&1 | sed 's/^/    /' || true
+        log "  PCI devices (vendor 10de):"
+        lspci -d 10de: 2>&1 | sed 's/^/    /' || true
+        log "  Recent dmesg (nvidia/NVRM):"
+        dmesg 2>/dev/null | grep -iE 'nvidia|nvrm' | tail -30 | sed 's/^/    /' || true
+        fatal "expected ${EXPECTED_GPU_COUNT} GPUs in /proc/driver/nvidia/gpus, found ${gpus} — adapter init failed"
+    fi
+    log "Creating nodes for ${gpus} GPUs"
+
+    # 要创建两份：
+    #   - 宿主机的 /dev：工作负载 Pod 通过 toolkit 的 /dev/nvidia* bind mount 看到它们；
+    #   - 本容器自己的 /dev：驱动 Pod 内运行的 nvidia-smi / fabricmanager 需要通过
+    #     常规的设备文件接口与内核模块通信。
+    # 节点：nvidia0…nvidiaN-1（次设备号 0…N-1）、nvidiactl（255）、
+    #       nvidia-uvm（0）、nvidia-uvm-tools（1）。已存在的不重复创建。
+    local target
+    for target in "${HOST_DEV}" "/dev"; do
+        local i
+        for i in $(seq 0 $((gpus - 1))); do
+            if [ ! -e "${target}/nvidia${i}" ]; then
+                mknod -m 666 "${target}/nvidia${i}" c "${nv_major}" "${i}"
+            fi
+        done
+        [ -e "${target}/nvidiactl" ] || mknod -m 666 "${target}/nvidiactl" c "${nv_major}" 255
+        if [ -n "${nv_uvm_major}" ]; then
+            [ -e "${target}/nvidia-uvm" ]       || mknod -m 666 "${target}/nvidia-uvm"       c "${nv_uvm_major}" 0
+            [ -e "${target}/nvidia-uvm-tools" ] || mknod -m 666 "${target}/nvidia-uvm-tools" c "${nv_uvm_major}" 1
+        fi
+    done
+
+    log "Host /dev/nvidia* now:"
+    ls -la "${HOST_DEV}"/nvidia* 2>&1 | head -20 || true
+}
+
+# ── 启动 nvidia-persistenced ────────────────────────────────────────────────
+# 原注释：B300 有 NVSwitch fabric，所以需要 persistenced 来保持稳定的 PCI 状态
+# （这个机制本文没有验证）。
+# 关于参数的重要说明（实测与上游对照）：
+#   --no-persistence-mode：启动时强制关闭所有 GPU 的 persistence mode。此时守护进程
+#       在运行，但不持有任何 /dev/nvidia* 设备文件；后果是 dcgmi diag -r 1 的
+#       software 项报 Fail，且在没有其他进程持有 GPU 时 cuInit 要多花约 18 秒。
+#       上游官方驱动容器的所有变体都用 --persistence-mode，没有找到关闭它的理由。
+#   --user root：多余（容器本来就是 root），无害。
+# 已在运行则直接返回，并且不会检查或修改它的 persistence mode。
+start_persistenced() {
+    if pgrep -x nvidia-persiste >/dev/null 2>&1; then
+        log "nvidia-persistenced already running"
+        return
+    fi
+    log "Starting nvidia-persistenced"
+    /usr/bin/nvidia-persistenced --no-persistence-mode --user root \
+        || fatal "nvidia-persistenced failed to start"
+    # 确认它真的活着：守护进程化（fork 到后台）之后，进程可能立刻退出。
+    # 注意：这里只检查"进程存在"，不检查 GPU 的 persistence mode 状态。
+    sleep 1
+    pgrep -x nvidia-persiste >/dev/null 2>&1 \
+        || fatal "nvidia-persistenced exited immediately after start"
+}
+
+# ── 启动 NVIDIA Fabric Manager ──────────────────────────────────────────────
+# NVSwitch 系统必需（B300 一定有）。没有它，NVSwitch 机器上的 nvidia-smi 会报
+# "No devices were found"。
+#
+# 这里委托给 nvidia-fabricmanager-start.sh（由 nvidia-fabricmanager 包提供，
+# 不是本目录的文件），因为 NVL5+（B300）系统需要：
+#   1. 通过 lspci 的 VPD（找 SW_MNG 标记）加 ibstat 找到管理用的 ConnectX 端口；
+#   2. 先用抓到的端口 GUID 启动 nvlsm（NVLink 子网管理器）；
+#   3. 再用同一个端口 GUID 启动 nv-fabricmanager。
+# 用 shell 自己手写这些很脆弱，所以直接复用 NVIDIA 官方提供的包装脚本。
+# 对比上游官方驱动容器：它会先检测是不是 NVL5+（遍历 infiniband 设备的 vpd 找
+# SW_MNG）、启动前等待 mlx5_core 和 ib_umad 模块、并显式传入配置与 pid 文件参数；
+# 本脚本全部省略，依赖默认值和"B300 一定是 NVL5+"的假设。
+start_fabricmanager() {
+    if pgrep -x nv-fabricmanage >/dev/null 2>&1; then
+        log "nv-fabricmanager already running"
+        return
+    fi
+    [ -x /usr/bin/nvidia-fabricmanager-start.sh ] \
+        || fatal "/usr/bin/nvidia-fabricmanager-start.sh missing — required on B300"
+    mkdir -p /var/run/nvidia-fabricmanager
+    log "Starting nvidia-fabricmanager-start.sh --mode start"
+    /usr/bin/nvidia-fabricmanager-start.sh --mode start \
+        || fatal "nvidia-fabricmanager-start.sh exited non-zero"
+    sleep 1
+    pgrep -x nv-fabricmanage >/dev/null 2>&1 \
+        || fatal "nv-fabricmanager exited immediately after start"
+}
+
+# ── 加载 nvidia_peermem（GPUDirect RDMA 的桥接模块）─────────────────────────
+# B300 节点存在的意义就是通过 RoCE 做多节点 NCCL，peermem 是其中的关键。
+# 如果 peermem 没加载，GPUDirect RDMA 就是关闭的，节点间吞吐会静默下降一个数量级
+# （单节点内走 NVLink 的测试一切正常，所以问题很难发现）。
+# 因此这里选择让 Pod 崩溃（CrashLoop），而不是静默降级。
+# 前置条件：mlx5_ib 已加载（宿主机的 RDMA 栈在位）。
+load_peermem() {
+    if ! lsmod | awk '{print $1}' | grep -qx mlx5_ib; then
+        fatal "mlx5_ib not loaded — RoCE/RDMA stack missing on a B300 node"
+    fi
+    if lsmod | awk '{print $1}' | grep -qx nvidia_peermem; then
+        log "nvidia_peermem already loaded"
+        return 0
+    fi
+    log "modprobe nvidia_peermem"
+    modprobe nvidia_peermem || fatal "nvidia_peermem load failed — GPUDirect RDMA unavailable"
+}
+
+# ── 发布驱动根文件系统 ──────────────────────────────────────────────────────
+# 把容器的根文件系统 bind-mount 到 /run/nvidia/driver（宿主机可见）。
+# container toolkit 生成的 CDI spec 会从这个路径把驱动库、nvidia-smi 等映射回
+# 工作负载容器里的标准路径；宿主机上也可以用 chroot /run/nvidia/driver 来使用
+# 驱动容器里的工具（如 nvidia-smi）。
+publish_driver_root() {
+    mkdir -p "${DRIVER_ROOT}"
+    if mountpoint -q "${DRIVER_ROOT}"; then
+        # 上一个崩溃的 Pod 留下的 rbind：先彻底卸载，再重新挂载。
+        log "Stale ${DRIVER_ROOT} mount detected — unmounting before re-bind"
+        umount -R "${DRIVER_ROOT}" || fatal "failed to unmount stale ${DRIVER_ROOT}"
+    fi
+    log "Bind-mounting / to ${DRIVER_ROOT}"
+    mount --rbind / "${DRIVER_ROOT}"
+    mount --make-rslave "${DRIVER_ROOT}"
+}
+
+# ── 通知 Operator：驱动已就绪 ───────────────────────────────────────────────
+# 写出 .driver-ctr-ready；Operator 的其他组件（toolkit、device plugin、validator）
+# 要等它出现之后才会继续。（上游官方脚本还会写 .driver-daemons-status，本脚本
+# 不写；本集群实测它不是必需的。）
+signal_ready() {
+    mkdir -p "${RUN_DIR}/validations"
+    touch "${RUN_DIR}/validations/.driver-ctr-ready"
+    echo $$ > "${PID_FILE}"
+    log "Signaled ready: ${RUN_DIR}/validations/.driver-ctr-ready"
+}
+
+# ── 等待进程退出（带超时）──────────────────────────────────────────────────
+# 参数：$1 = pgrep -x 使用的进程名，$2 = 最长等待秒数（默认 30）。
+# 超时后发 SIGKILL，再等 1 秒。
+wait_for_proc_exit() {
+    local pattern="$1" max_s="${2:-30}" elapsed=0
+    while pgrep -x "${pattern}" >/dev/null 2>&1; do
+        if [ "${elapsed}" -ge "${max_s}" ]; then
+            log "WARN: ${pattern} still running after ${max_s}s — sending SIGKILL"
+            pkill -KILL -x "${pattern}" 2>/dev/null || true
+            sleep 1
+            return
+        fi
+        sleep 1
+        elapsed=$((elapsed + 1))
+    done
+}
+
+# ── 优雅关闭 ────────────────────────────────────────────────────────────────
+# 幂等：可以安全地多次调用（TERM 信号的 trap 和 EXIT 的 trap 都会触发它）。
+# 清理顺序：先停 Fabric Manager 和 persistenced → 按依赖反方向 rmmod 全部模块
+# → 卸载 driver root 的 bind mount → 删除 PID 文件和就绪标记。
+# 注意：没有显式停 nvlsm（推断：随容器退出而结束）。
+# 如果还有进程占着 /dev/nvidia*，rmmod 会失败；这里忽略失败继续往下走，
+# 所以升级驱动前要先让 GPU 工作负载撤走。
+SHUTDOWN_DONE=0
+shutdown_handler() {
+    if [ "${SHUTDOWN_DONE}" = "1" ]; then return 0; fi
+    SHUTDOWN_DONE=1
+    log "Shutting down — stopping daemons and unloading modules"
+    pkill -TERM -x nv-fabricmanage 2>/dev/null || true
+    pkill -TERM -x nvidia-persiste 2>/dev/null || true
+    wait_for_proc_exit nv-fabricmanage 30
+    wait_for_proc_exit nvidia-persiste 30
+    for m in nvidia_peermem nvidia_uvm nvidia_modeset nvidia_drm nvidia; do
+        rmmod "${m}" 2>/dev/null || true
+    done
+    if mountpoint -q "${DRIVER_ROOT}"; then
+        umount -R "${DRIVER_ROOT}" || true
+    fi
+    rm -f "${PID_FILE}" "${RUN_DIR}/validations/.driver-ctr-ready"
+}
+
+# ── 发布 GSP 固件 ───────────────────────────────────────────────────────────
+publish_firmware() {
+    # Operator 把一个 hostPath 挂载到 /lib/firmware（卷名 nv-firmware，对应宿主机上的
+    # /run/nvidia/driver/lib/firmware）。我们把 GSP 固件文件拷进这个挂载点，
+    # 这样内核在探测 GPU 的 PCI 设备时才能加载到它们。
+    #
+    # 没有固件时：每张 GPU 的 adapter 初始化会失败，报
+    # "RmInitAdapter failed! (0x61:0x56:2038)"，nvidia-smi 显示
+    # "No devices were found"。
+    # 固件在镜像构建时被暂存在 /opt/nvidia-firmware（避免被这个挂载点遮住）。
+    local src=/opt/nvidia-firmware/nvidia
+    local dst=/lib/firmware/nvidia
+    [ -d "${src}" ] || fatal "firmware staging dir ${src} missing — image build problem"
+    log "Publishing GSP firmware to ${dst} (operator-mounted hostPath)"
+    mkdir -p "${dst}"
+    cp -r "${src}/." "${dst}/"
+    ls "${dst}/${DRIVER_VERSION}" 2>&1 | head -10
+}
+
+# ── 设置内核的固件搜索路径 ──────────────────────────────────────────────────
+# 把内核的固件加载器指向 Operator 的 hostPath。Operator 把
+# /sys/module/firmware_class/parameters/path 以 bind mount 的方式挂进了本容器，
+# 但它自己并不往里写，必须由我们来写。
+# 必须在 modprobe nvidia 之前执行，否则每张 GPU 的 adapter 初始化都会失败
+# （"RmInitAdapter failed (0x61:0x56:2038)"），因为内核找不到
+# nvidia/<版本>/gsp_ga10x.bin。
+set_firmware_search_path() {
+    local path_file=/sys/module/firmware_class/parameters/path
+    local search_path=/run/nvidia/driver/lib/firmware
+    [ -e "${path_file}" ] || fatal "${path_file} not present — operator volume mount missing"
+    [ -w "${path_file}" ] || fatal "${path_file} not writable — kernel won't find GSP firmware"
+    log "Setting kernel firmware search path: ${search_path}"
+    echo -n "${search_path}" > "${path_file}"
+    log "firmware_class.path now: $(cat ${path_file})"
+}
+
+# ── init：驱动 Pod 主流程 ───────────────────────────────────────────────────
+# 步骤严格串行，顺序不能随意调整：
+#   固件要在 modprobe 之前就位；Fabric Manager 要在模块加载和设备节点之后；
+#   peermem 放在最后（它依赖 nvidia 和宿主机的 ib_uverbs）。
+cmd_init() {
+    mkdir -p "${RUN_DIR}/validations"
+    trap shutdown_handler EXIT SIGTERM SIGINT
+    build_modules
+    publish_firmware                # 把 .bin 固件文件放进 Operator 挂载的 hostPath
+    set_firmware_search_path        # 在 modprobe 之前告诉内核去那里找固件
+    unload_modules_if_loaded        # 清理上一个 Pod 留下的状态
+    load_modules
+    create_device_nodes             # 断言驱动恰好探测到 8 张 GPU
+    publish_driver_root             # bind-mount 根文件系统，供 toolkit 等读取驱动库
+    start_persistenced              # B300 上失败即 fatal
+    start_fabricmanager             # B300 上失败即 fatal
+    load_peermem                    # B300 上失败即 fatal（RDMA 是关键）
+    signal_ready
+    log "Driver pod is ready. Sleeping forever."
+    # 驱动已经加载进宿主机内核，容器不能退出，所以在这里一直睡眠。
+    while true; do sleep 3600 & wait $!; done
+}
+
+# ── reload_nvidia_peermem：peermem sidecar 的入口 ──────────────────────────
+# 等 nvidia 模块就绪后加载 nvidia_peermem；已加载就跳过；失败只记 WARN，不退出。
+# 注意（实测与源码）：sidecar 是另一个容器，用的是镜像里"预编译的旧版 peermem"，
+# 那是一个空壳（init 返回 -EINVAL），所以它单独 modprobe 永远不会成功；
+# 本集群里它第一次尝试时 peermem 还没被主容器加载，就记了一条 WARN。
+# 之后主容器加载了真正的模块，探针（probe_nvidia_peermem）通过，没有造成影响。
+cmd_reload_nvidia_peermem() {
+    log "reload_nvidia_peermem: starting"
+    until lsmod | awk '{print $1}' | grep -qx nvidia; do
+        log "Waiting for nvidia kernel module…"
+        sleep 5
+    done
+    if lsmod | awk '{print $1}' | grep -qx nvidia_peermem; then
+        log "nvidia_peermem already loaded"
+    else
+        log "Loading nvidia_peermem"
+        modprobe nvidia_peermem || log "WARN: nvidia_peermem modprobe failed"
+    fi
+    log "Sleeping forever (peermem sidecar)"
+    while true; do sleep 3600 & wait $!; done
+}
+
+# ── probe_nvidia_peermem：peermem sidecar 的探针 ───────────────────────────
+# lsmod 里有 nvidia_peermem 就退出 0（健康），否则退出 1。
+cmd_probe_nvidia_peermem() {
+    if lsmod | awk '{print $1}' | grep -qx nvidia_peermem; then exit 0; fi
+    exit 1
+}
+
+# ── 子命令分发（不带参数时默认执行 init）───────────────────────────────────
+case "${1:-init}" in
+    init)                    cmd_init ;;
+    reload_nvidia_peermem)   cmd_reload_nvidia_peermem ;;
+    probe_nvidia_peermem)    cmd_probe_nvidia_peermem ;;
+    *) echo "Usage: $0 {init|reload_nvidia_peermem|probe_nvidia_peermem}"; exit 1 ;;
+esac

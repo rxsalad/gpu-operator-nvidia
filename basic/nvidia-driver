@@ -1,0 +1,221 @@
+#!/bin/bash
+# NVIDIA driver-container entrypoint for DOKS H100 single-GPU nodes.
+#
+# Simplified from the B300 variant: no RDMA, no NVSwitch, no MIG.
+# Assumes: exactly 1 GPU, no MOFED, no Fabric Manager.
+#
+# Subcommand (invoked by the GPU Operator):
+#   init  — main driver pod entrypoint
+
+set -eu
+
+DRIVER_VERSION="${DRIVER_VERSION:?DRIVER_VERSION env required}"
+HOST_KERNEL="$(uname -r)"
+RUN_DIR=/run/nvidia
+DRIVER_ROOT=${RUN_DIR}/driver
+PID_FILE=${RUN_DIR}/nvidia-driver.pid
+HOST_DEV=/proc/1/root/dev
+EXPECTED_GPU_COUNT=1
+
+log() { echo "[nvidia-driver] $*"; }
+fatal() { log "FATAL: $*"; exit 1; }
+
+# ── Build / verify kernel modules ─────────────────────────────────────
+build_modules() {
+    log "Host kernel: ${HOST_KERNEL}"
+    log "Driver version: ${DRIVER_VERSION}"
+
+    if [ ! -d "/lib/modules/${HOST_KERNEL}/build" ] && \
+       [ ! -d "/usr/src/linux-headers-${HOST_KERNEL}" ]; then
+        fatal "no kernel headers for ${HOST_KERNEL} found"
+    fi
+
+    # Verify the prebuilt DKMS modules exist (built in the Dockerfile).
+    # Unlike B300 there is no MOFED dependency, so the prebuilt modules
+    # are complete — no runtime rebuild is needed.
+    if [ ! -f "/lib/modules/${HOST_KERNEL}/updates/dkms/nvidia.ko" ] && \
+       [ ! -f "/lib/modules/${HOST_KERNEL}/updates/dkms/nvidia.ko.xz" ]; then
+        log "Prebuilt nvidia.ko not found — building via DKMS"
+        dkms install -m nvidia -v "${DRIVER_VERSION}" -k "${HOST_KERNEL}" --no-depmod
+    else
+        log "Prebuilt DKMS modules verified for ${HOST_KERNEL}"
+    fi
+}
+
+# ── Unload stale modules from a prior pod ─────────────────────────────
+unload_modules_if_loaded() {
+    local any_loaded=0
+    for m in nvidia_uvm nvidia_modeset nvidia_drm nvidia; do
+        if lsmod | awk '{print $1}' | grep -qx "${m}"; then
+            any_loaded=1
+            break
+        fi
+    done
+    if [ "${any_loaded}" = "0" ]; then
+        return
+    fi
+    log "Pre-existing nvidia modules detected — unloading for a clean reload"
+    pkill -x nvidia-persiste 2>/dev/null || true
+    for m in nvidia_uvm nvidia_modeset nvidia_drm nvidia; do
+        if lsmod | awk '{print $1}' | grep -qx "${m}"; then
+            log "rmmod ${m}"
+            rmmod "${m}" 2>/dev/null || log "WARN: rmmod ${m} returned non-zero"
+        fi
+    done
+}
+
+# ── Load kernel modules ───────────────────────────────────────────────
+load_modules() {
+    log "Running depmod for ${HOST_KERNEL}"
+    depmod "${HOST_KERNEL}" || true
+    for m in nvidia nvidia_uvm nvidia_modeset; do
+        if lsmod | awk '{print $1}' | grep -qx "${m}"; then
+            log "${m} already loaded"
+            continue
+        fi
+        log "modprobe ${m}"
+        modprobe "${m}"
+    done
+}
+
+# ── Create /dev/nvidia* on both host and container ────────────────────
+create_device_nodes() {
+    log "Creating /dev/nvidia* device nodes"
+
+    local nv_major nv_uvm_major
+    nv_major=$(awk '$2=="nvidia-frontend" || $2=="nvidia" {print $1; exit}' /proc/devices)
+    nv_uvm_major=$(awk '$2=="nvidia-uvm" {print $1; exit}' /proc/devices)
+
+    if [ -z "${nv_major}" ]; then
+        log "/proc/devices nvidia entries:"
+        grep -i nvidia /proc/devices || true
+        fatal "nvidia char major not found in /proc/devices — module didn't register"
+    fi
+    log "nvidia char major=${nv_major}, nvidia-uvm major=${nv_uvm_major:-none}"
+
+    local gpus
+    gpus=$(ls /proc/driver/nvidia/gpus 2>/dev/null | wc -l)
+    if [ "${gpus}" -ne "${EXPECTED_GPU_COUNT}" ]; then
+        log "GPU diagnostics:"
+        log "  /proc/driver/nvidia/gpus:"
+        ls /proc/driver/nvidia/gpus 2>&1 | sed 's/^/    /' || true
+        log "  PCI devices (vendor 10de):"
+        lspci -d 10de: 2>&1 | sed 's/^/    /' || true
+        fatal "expected ${EXPECTED_GPU_COUNT} GPU in /proc/driver/nvidia/gpus, found ${gpus}"
+    fi
+    log "Detected ${gpus} GPU(s)"
+
+    local target
+    for target in "${HOST_DEV}" "/dev"; do
+        local i
+        for i in $(seq 0 $((gpus - 1))); do
+            [ -e "${target}/nvidia${i}" ] || \
+                mknod -m 666 "${target}/nvidia${i}" c "${nv_major}" "${i}"
+        done
+        [ -e "${target}/nvidiactl" ] || \
+            mknod -m 666 "${target}/nvidiactl" c "${nv_major}" 255
+        if [ -n "${nv_uvm_major}" ]; then
+            [ -e "${target}/nvidia-uvm" ]       || \
+                mknod -m 666 "${target}/nvidia-uvm"       c "${nv_uvm_major}" 0
+            [ -e "${target}/nvidia-uvm-tools" ] || \
+                mknod -m 666 "${target}/nvidia-uvm-tools" c "${nv_uvm_major}" 1
+        fi
+    done
+
+    log "Host /dev/nvidia*:"
+    ls -la "${HOST_DEV}"/nvidia* 2>&1 | head -20 || true
+}
+
+# ── Start nvidia-persistenced ─────────────────────────────────────────
+start_persistenced() {
+    if pgrep -x nvidia-persiste >/dev/null 2>&1; then
+        log "nvidia-persistenced already running"
+        return
+    fi
+    log "Starting nvidia-persistenced"
+    /usr/bin/nvidia-persistenced --no-persistence-mode --user root \
+        || fatal "nvidia-persistenced failed to start"
+    sleep 1
+    pgrep -x nvidia-persiste >/dev/null 2>&1 \
+        || fatal "nvidia-persistenced exited immediately after start"
+}
+
+# ── Publish driver rootfs for toolkit / dcgm ──────────────────────────
+publish_driver_root() {
+    mkdir -p "${DRIVER_ROOT}"
+    if mountpoint -q "${DRIVER_ROOT}"; then
+        log "Stale ${DRIVER_ROOT} mount detected — unmounting before re-bind"
+        umount -R "${DRIVER_ROOT}" || fatal "failed to unmount stale ${DRIVER_ROOT}"
+    fi
+    log "Bind-mounting / to ${DRIVER_ROOT}"
+    mount --rbind / "${DRIVER_ROOT}"
+    mount --make-rslave "${DRIVER_ROOT}"
+}
+
+# ── Publish GSP firmware ──────────────────────────────────────────────
+publish_firmware() {
+    local src=/opt/nvidia-firmware/nvidia
+    local dst=/lib/firmware/nvidia
+    [ -d "${src}" ] || fatal "firmware staging dir ${src} missing"
+    log "Publishing GSP firmware to ${dst}"
+    mkdir -p "${dst}"
+    cp -r "${src}/." "${dst}/"
+}
+
+# ── Set kernel firmware search path ───────────────────────────────────
+set_firmware_search_path() {
+    local path_file=/sys/module/firmware_class/parameters/path
+    local search_path=/run/nvidia/driver/lib/firmware
+    [ -e "${path_file}" ] || fatal "${path_file} not present — operator volume mount missing"
+    [ -w "${path_file}" ] || fatal "${path_file} not writable"
+    log "Setting kernel firmware search path: ${search_path}"
+    echo -n "${search_path}" > "${path_file}"
+}
+
+# ── Signal ready ──────────────────────────────────────────────────────
+signal_ready() {
+    mkdir -p "${RUN_DIR}/validations"
+    touch "${RUN_DIR}/validations/.driver-ctr-ready"
+    echo $$ > "${PID_FILE}"
+    log "Signaled ready"
+}
+
+# ── Graceful shutdown ─────────────────────────────────────────────────
+SHUTDOWN_DONE=0
+shutdown_handler() {
+    if [ "${SHUTDOWN_DONE}" = "1" ]; then return 0; fi
+    SHUTDOWN_DONE=1
+    log "Shutting down"
+    pkill -TERM -x nvidia-persiste 2>/dev/null || true
+    for m in nvidia_uvm nvidia_modeset nvidia_drm nvidia; do
+        rmmod "${m}" 2>/dev/null || true
+    done
+    if mountpoint -q "${DRIVER_ROOT}"; then
+        umount -R "${DRIVER_ROOT}" || true
+    fi
+    rm -f "${PID_FILE}" "${RUN_DIR}/validations/.driver-ctr-ready"
+}
+
+# ── Main ──────────────────────────────────────────────────────────────
+cmd_init() {
+    mkdir -p "${RUN_DIR}/validations"
+    trap shutdown_handler EXIT SIGTERM SIGINT
+
+    build_modules               # verify or build DKMS modules
+    publish_firmware            # drop GSP firmware into operator-mounted hostPath
+    set_firmware_search_path    # tell the kernel to look there
+    unload_modules_if_loaded    # clean state from any prior pod
+    load_modules                # modprobe nvidia → uvm → modeset
+    create_device_nodes         # mknod /dev/nvidia* (host + container)
+    publish_driver_root         # bind-mount rootfs for toolkit / dcgm
+    start_persistenced          # keep driver resident
+
+    signal_ready
+    log "Driver pod is ready. Sleeping forever."
+    while true; do sleep 3600 & wait $!; done
+}
+
+case "${1:-init}" in
+    init) cmd_init ;;
+    *)    echo "Usage: $0 init"; exit 1 ;;
+esac

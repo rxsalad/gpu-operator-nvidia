@@ -1,0 +1,40 @@
+# Validates: NVIDIA device plugin advertisement + container toolkit injection.
+#
+# Requesting 1 GPU proves the device plugin is advertising it, and seeing it
+# from inside an unprivileged container proves the toolkit injected the driver
+# libraries and /dev/nvidia* nodes.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: gpu-alloc-1
+  namespace: default
+spec:
+  restartPolicy: Never
+  tolerations:
+    - key: nvidia.com/gpu
+      operator: Exists
+      effect: NoSchedule
+  containers:
+    - name: smi
+      image: nvcr.io/nvidia/cuda:13.0.1-base-ubuntu24.04
+      command: ["/bin/bash", "-c"]
+      args:
+        - |
+          set -e
+          echo "===== nvidia-smi -L ====="
+          nvidia-smi -L
+          echo
+          echo "===== GPU count seen by container ====="
+          nvidia-smi -L | wc -l
+          echo
+          echo "===== nvidia-smi (full) ====="
+          nvidia-smi
+          echo
+          echo "===== GPU memory info ====="
+          nvidia-smi --query-gpu=name,memory.total,memory.free,driver_version,compute_cap --format=csv
+          echo
+          echo "===== CUDA visible devices ====="
+          echo "CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-not set}"
+      resources:
+        limits:
+          nvidia.com/gpu: "1"

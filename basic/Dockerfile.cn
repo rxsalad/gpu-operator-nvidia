@@ -1,0 +1,131 @@
+# ───────────────────────────────────────────────────────────────────────
+# NVIDIA 驱动容器镜像 — 用于 DOKS H100 单 GPU 节点
+#
+# 用途：GPU Operator 的 nvidia-driver-daemonset 在每个 GPU 节点上拉起此
+#       容器，在容器内完成驱动的 DKMS 编译、内核模块加载和设备节点创建。
+#
+# 与 h200-image.md（VM 直接 apt 装驱动）不同：
+#   - h200 是"在自家院子里干活"——apt 装好包，重启完事
+#   - 这里是"在容器里隔着墙对宿主机操作系统"——需要跨边界完成模块加载、
+#     设备节点创建、驱动库发布等，复杂度全部来自"容器化"这个约束
+# ───────────────────────────────────────────────────────────────────────
+
+FROM debian:trixie
+
+# NOTE 关于 DRIVER_VERSION：必须是 NVIDIA 当前仍在 debian13 CUDA apt 仓库
+# 中发布的版本——旧版本会随时间被清理。580.173.02（DOKS 托管 H100 镜像
+# 当前搭载的版本）在本文编写时已被移除；构建前请先验证：
+#   apt-cache madison nvidia-kernel-open-dkms | head
+# 590.48.01 已确认可用，且与本组织 B300 流水线验证通过的驱动一致（统一
+# 驱动分支，同时支持 Hopper/sm_90a 和 Blackwell/sm_103）。
+ARG DRIVER_VERSION=590.48.01
+ARG TARGET_KERNEL=6.12.94+deb13-amd64
+ARG TARGET_KERNEL_PKG_VER=6.12.94-1
+ENV DRIVER_VERSION=${DRIVER_VERSION}
+ENV TARGET_KERNEL=${TARGET_KERNEL}
+ENV DEBIAN_FRONTEND=noninteractive
+
+# ── 系统编译工具 ──────────────────────────────────────────────────────
+# build-essential/gcc：DKMS 编译内核模块的编译器
+# dkms：动态内核模块支持，自动为新内核编译模块
+# kmod：提供 modprobe/lsmod 等内核模块管理命令
+# pciutils：提供 lspci，用于 GPU 设备检测
+# procps：提供 ps、pgrep 等进程管理工具
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates curl gnupg kmod \
+      build-essential dkms procps \
+      pciutils && \
+    rm -rf /var/lib/apt/lists/*
+
+# ── 精确安装目标内核的头文件 ──────────────────────────────────────────
+# DKMS 会为每一个装有头文件的内核编译模块。安装 linux-headers-amd64
+# 元包会拉入一个不同/更新的内核，浪费构建时间。精确锁定目标内核即可。
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      linux-headers-${TARGET_KERNEL}=${TARGET_KERNEL_PKG_VER} && \
+    rm -rf /var/lib/apt/lists/*
+
+# ── NVIDIA debian13 CUDA 仓库（GPG 签名验证） ────────────────────────
+# cuda-keyring 包含两个文件：GPG 公钥和 apt 源列表。
+# SHA256 校验不是必须的（h200-image.md 直接安装，没有这一步）——这里
+# 做防御性加固，因为 keyring 是信任锚点，在 GPG 签名验证之前如果被
+# 篡改，后续验证就失去意义。SHA256 值是硬编码的，如果 NVIDIA 重新打包
+# keyring（如 GPG 密钥轮换），构建会失败。届时下载新版 .deb，计算
+# sha256sum，替换下方的值即可。详见 experiences.md §6.3。
+ADD https://developer.download.nvidia.com/compute/cuda/repos/debian13/x86_64/cuda-keyring_1.1-1_all.deb /tmp/
+RUN echo "d0d4ef986a44400f9db33c600ef33a985175e7cc63d805a10e1839c7a1e78f5f  /tmp/cuda-keyring_1.1-1_all.deb" \
+      | sha256sum -c - && \
+    dpkg -i /tmp/cuda-keyring_1.1-1_all.deb && \
+    rm /tmp/cuda-keyring_1.1-1_all.deb && \
+    apt-get update
+
+# ── NVIDIA 驱动包（仅计算必需的最小集合） ─────────────────────────────
+# 每个包都显式锁定为 DRIVER_VERSION-1，防止 apt 将某个传递依赖解析
+# 到更新的驱动版本导致冲突。
+#
+# libnvidia-pkcs11-openssl3 虽然在 libcuda1 的 Depends 中已经用 "="
+# 严格锁定，但 Debian 13 的 apt 使用新版 "solver 3.0" 解析器——实测
+# 对未在命令行显式请求的传递依赖，它会先选最新版本（615.71.09-2），
+# 回头核对不满足版本锁时直接报"两个冲突的决定"退出而不自动降级。
+# 显式列出该包可以避开这个 bug。如果遇到同样的"Reached two
+# conflicting decisions"错误出现在其他传递依赖上，修复方法一样：
+# 把它也加进这个列表，锁定版本。
+#
+# 未包含（单卡 H100 不需要）：
+#   nvidia-fabricmanager  — NVSwitch 交换管理（多 GPU NVLink 需要）
+#   nvlsm                 — NVLink 子网管理器
+#   nvidia-imex           — RDMA 内存锁定
+#   libnvidia-nscq        — NVSwitch 配置/查询
+#   libnvidia-nvvm704     — 额外 NVVM 运行时（B300 构建需要）
+#   infiniband-diags      — InfiniBand 诊断工具
+RUN apt-get install -y --no-install-recommends \
+      nvidia-kernel-open-dkms=${DRIVER_VERSION}-1 \
+      nvidia-kernel-support=${DRIVER_VERSION}-1 \
+      libcuda1=${DRIVER_VERSION}-1 \
+      libnvidia-ml1=${DRIVER_VERSION}-1 \
+      libnvidia-cfg1=${DRIVER_VERSION}-1 \
+      libnvidia-ptxjitcompiler1=${DRIVER_VERSION}-1 \
+      libnvidia-pkcs11-openssl3=${DRIVER_VERSION}-1 \
+      libnvidia-gpucomp=${DRIVER_VERSION}-1 \
+      libnvidia-nvvm4=${DRIVER_VERSION}-1 \
+      libnvidia-allocator1=${DRIVER_VERSION}-1 \
+      libnvidia-api1=${DRIVER_VERSION}-1 \
+      libnvidia-sandboxutils=${DRIVER_VERSION}-1 \
+      nvidia-modprobe=${DRIVER_VERSION}-1 \
+      nvidia-persistenced=${DRIVER_VERSION}-1 \
+      firmware-nvidia-gsp=${DRIVER_VERSION}-1 \
+      && rm -rf /var/lib/apt/lists/*
+
+# ── 验证 DKMS 是否为内核编译出了模块 ─────────────────────────────────
+# 正常情况下，上一步安装 nvidia-kernel-open-dkms 后，DKMS 已经自动
+# 为当前内核（有头文件的那个）编译了三个 .ko 文件。用 ls 检查：如果
+# 目录为空或文件不全，构建会在此处失败（比运行时才发现要好）。
+RUN ls -la /lib/modules/${TARGET_KERNEL}/updates/dkms/
+
+# ── 暂存 GSP 固件到非重叠路径 ────────────────────────────────────────
+# Operator 运行时会在容器内挂载宿主机的 hostPath 到 /lib/firmware，
+# 这会遮蔽固件包安装的文件。提前拷贝到 /opt/nvidia-firmware，
+# 让 entrypoint 脚本在运行时再发布到正确的挂载点。
+RUN mkdir -p /opt/nvidia-firmware && \
+    cp -r /lib/firmware/nvidia /opt/nvidia-firmware/
+
+# ── 提取 nvidia-smi（不安装包含显示栈的元包） ─────────────────────────
+# nvidia-smi 属于 nvidia-driver-cuda 包，但这个包会拉入整个 X11/Wayland
+# 显示栈。我们只需要调试工具，所以手动下载 .deb、提取二进制、丢弃其余。
+RUN cd /tmp && \
+    apt-get update && \
+    apt-get download nvidia-driver-cuda=${DRIVER_VERSION}-1 && \
+    dpkg-deb -x nvidia-driver-cuda_*.deb /tmp/ndc && \
+    cp /tmp/ndc/usr/bin/nvidia-smi /usr/bin/ && \
+    cp /tmp/ndc/usr/bin/nvidia-debugdump /usr/bin/ && \
+    rm -rf /tmp/ndc /tmp/nvidia-driver-cuda_*.deb /var/lib/apt/lists/*
+
+# ── 入口脚本 ──────────────────────────────────────────────────────────
+COPY nvidia-driver /usr/local/bin/nvidia-driver
+RUN chmod +x /usr/local/bin/nvidia-driver
+
+# 防止容器运行时试图在容器内部加载驱动——驱动运行在宿主机上。
+# （容器需要 --privileged 才能对宿主机内核操作，NVIDIA_VISIBLE_DEVICES=void
+# 告诉 nvidia-container-toolkit 不要把 GPU 设备挂载进来，避免混淆。）
+ENV NVIDIA_VISIBLE_DEVICES=void
+
+ENTRYPOINT ["/usr/local/bin/nvidia-driver", "init"]

@@ -1,0 +1,45 @@
+# Validates: NVIDIA device plugin advertisement + container toolkit injection (8 GPUs).
+#
+# Requesting 8 GPUs proves the device plugin advertises all of them, and seeing
+# 8 GPUs from inside an unprivileged container proves the toolkit injected the
+# driver libraries and /dev/nvidia* nodes. nvidia-smi topo and the NVLink
+# status additionally prove the NVSwitch fabric is usable from the workload.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: gpu-alloc-8
+  namespace: default
+spec:
+  restartPolicy: Never
+  tolerations:
+    - key: nvidia.com/gpu
+      operator: Exists
+      effect: NoSchedule
+  containers:
+    - name: smi
+      image: nvcr.io/nvidia/cuda:13.0.1-base-ubuntu24.04
+      command: ["/bin/bash", "-c"]
+      args:
+        - |
+          set -e
+          echo "===== nvidia-smi -L ====="
+          nvidia-smi -L
+          echo
+          echo "===== GPU count seen by container ====="
+          nvidia-smi -L | wc -l
+          echo
+          echo "===== GPU info ====="
+          nvidia-smi --query-gpu=index,name,memory.total,driver_version,compute_cap --format=csv
+          echo
+          echo "===== NVLink (GPU 0) ====="
+          nvidia-smi nvlink -s -i 0 | head -4
+          echo
+          echo "===== GPU-GPU topology (GPU rows only) ====="
+          nvidia-smi topo -m | sed -n 1,9p | cut -f1-9
+          echo
+          echo "===== CUDA visible devices ====="
+          echo "NVIDIA_VISIBLE_DEVICES=${NVIDIA_VISIBLE_DEVICES:-not set}"
+          echo "CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-not set}"
+      resources:
+        limits:
+          nvidia.com/gpu: "8"
